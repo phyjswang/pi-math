@@ -12,10 +12,12 @@ import { resolveFormulaColor } from "./text-color.js";
 import {
   containsPotentialMath,
   expandMathInMarkdown,
+  GENERATED_MATH_LANGUAGE,
   stripGeneratedMathFenceLines,
 } from "./transform.js";
 
 const MAX_RASTER_HEIGHT_PX = 4096;
+const MAX_INLINE_REFITS = 2;
 
 type MarkdownInternals = {
   text: string;
@@ -26,11 +28,13 @@ type MarkdownInternals = {
 
 type MarkdownRender = (this: Markdown, width: number) => readonly string[];
 
+type MarkdownPlacement = FormulaImagePlacement & { latex: string };
+
 interface CachedTransform {
   source: string;
   layoutKey: string;
   transformed: string;
-  placements: FormulaImagePlacement[];
+  placements: MarkdownPlacement[];
 }
 
 // Pi recreates Markdown instances for every streamed delta. Keep completed formula IDs
@@ -68,9 +72,42 @@ function imageMarker(
   columns: number,
   inline: boolean,
 ): string {
-  if (!inline) return `__PI_MATH_IMAGE_${imageId}_${index}__`;
+  // The marker plus code-block indent must fit wherever the generated fence fits.
+  if (!inline) return `__${imageId.toString(36)}_${index.toString(36)}__`;
   const privateUseCharacter = String.fromCodePoint(0xe000 + (index % 0x1900));
   return privateUseCharacter.repeat(columns);
+}
+
+// List prefixes, quotes and table borders can leave fewer cells than the
+// Markdown width. Measure the actual runs instead of guessing the indentation.
+function refitSplitMarkers(
+  text: string,
+  lines: readonly string[],
+  placements: MarkdownPlacement[],
+  fit?: (latex: string, columns: number) => FormulaImagePlacement["raster"] | undefined,
+): string {
+  const widths = new Map<string, number>();
+  for (const line of lines) {
+    for (const [run, cell] of line.matchAll(/([\ue000-\uf8ff])\1*/gu)) {
+      widths.set(cell, Math.max(widths.get(cell) ?? 0, run.length));
+    }
+  }
+
+  for (const placement of placements) {
+    if (!placement.inline) continue;
+    const columns = widths.get(placement.marker[0]!);
+    if (!columns || columns >= placement.marker.length) continue;
+    const raster = fit?.(placement.latex, columns);
+    if (!raster) {
+      text = text.replace(placement.marker, () => placement.fallbackText);
+      continue;
+    }
+    const marker = placement.marker.slice(0, raster.columns);
+    text = text.replace(placement.marker, marker);
+    placement.marker = marker;
+    placement.raster = raster;
+  }
+  return text;
 }
 
 function allocateMathImageId(): number {
@@ -138,10 +175,20 @@ export function installMarkdownMathPatch(renderer: TerminalMathRenderer): MathPa
     const layoutKey = `${width}:${paddingX}:${color}:${protocol}:${cells.widthPx}:${cells.heightPx}`;
     const maxBlockRows = Math.max(1, Math.floor(MAX_RASTER_HEIGHT_PX / cells.heightPx));
 
+    const rasterize = (latex: string, display: boolean, inline: boolean, maxWidthCells: number) =>
+      renderer.render(latex, display, color, {
+        maxWidthCells,
+        maxHeightCells: inline ? 1 : maxBlockRows,
+        cellWidthPx: cells.widthPx,
+        cellHeightPx: cells.heightPx,
+        fitHeight: inline,
+      });
+
     let transformed: string;
-    let placements: FormulaImagePlacement[];
+    let placements: MarkdownPlacement[];
     const cached = transformCache.get(this);
-    if (cached?.source === source && cached.layoutKey === layoutKey) {
+    const cacheHit = cached?.source === source && cached.layoutKey === layoutKey;
+    if (cacheHit) {
       ({ transformed, placements } = cached);
     } else {
       placements = [];
@@ -150,14 +197,9 @@ export function installMarkdownMathPatch(renderer: TerminalMathRenderer): MathPa
       transformed = expandMathInMarkdown(source, (latex, display, context) => {
         const inline = !display && !context.standalone;
         if (inline && protocol !== "kitty") return undefined;
+        if (!inline && contentWidth < 3 + GENERATED_MATH_LANGUAGE.length) return undefined;
 
-        const raster = renderer.render(latex, display, color, {
-          maxWidthCells: contentWidth,
-          maxHeightCells: inline ? 1 : maxBlockRows,
-          cellWidthPx: cells.widthPx,
-          cellHeightPx: cells.heightPx,
-          fitHeight: inline,
-        });
+        const raster = rasterize(latex, display, inline, contentWidth);
         if (!raster) return undefined;
 
         const identity = formulaIdentity(latex, display, context);
@@ -165,6 +207,7 @@ export function installMarkdownMathPatch(renderer: TerminalMathRenderer): MathPa
         imageIds.set(identity, imageId);
         const marker = imageMarker(imageId, placements.length, raster.columns, inline);
         placements.push({
+          latex,
           marker,
           imageId,
           raster,
@@ -187,16 +230,30 @@ export function installMarkdownMathPatch(renderer: TerminalMathRenderer): MathPa
           transformLineages = transformLineages.slice(0, MAX_TRANSFORM_LINEAGES);
         }
       }
-      transformCache.set(this, { source, layoutKey, transformed, placements });
     }
 
     if (transformed === source || placements.length === 0) {
+      transformCache.set(this, { source, layoutKey, transformed, placements });
       return delegate.call(this, width);
     }
 
     markdown.text = transformed;
     try {
-      const textLines = stripGeneratedMathFenceLines(delegate.call(this, width));
+      let textLines = stripGeneratedMathFenceLines(delegate.call(this, width));
+      if (!cacheHit) {
+        // A table can redistribute its columns after a refit. Bound reflow
+        // and let Markdown handle any formula that still cannot fit intact.
+        const fit = (latex: string, columns: number) => rasterize(latex, false, true, columns);
+        for (let pass = 0; pass <= MAX_INLINE_REFITS; pass++) {
+          const next = refitSplitMarkers(
+            markdown.text, textLines, placements, pass < MAX_INLINE_REFITS ? fit : undefined,
+          );
+          if (next === markdown.text) break;
+          markdown.text = next;
+          textLines = stripGeneratedMathFenceLines(delegate.call(this, width));
+        }
+        transformCache.set(this, { source, layoutKey, transformed: markdown.text, placements });
+      }
       return insertFormulaImages(textLines, placements, { renderWidth: width, paddingX });
     } finally {
       markdown.text = source;

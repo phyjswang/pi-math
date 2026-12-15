@@ -181,6 +181,27 @@ $$`;
     assert.equal(imageColumns(wideImage), imageColumns(narrowImage));
     assert.ok(wideImage.indexOf("\x1b_G") > narrowImage.indexOf("\x1b_G"));
 
+    // Narrow overlay: the display marker itself must not wrap onto another row.
+    const compact = new Markdown("Before\n$$x^2$$\nAfter", 0, 0, markdownTheme);
+    const compactLines = compact.render(18);
+    assert.equal(kittyImageCount(compactLines), 1);
+    assert.doesNotMatch(compactLines.join("\n"), /__|pi-math|```/u);
+    assert.doesNotMatch(compact.render(12).join("\n"), /__|pi-math|```/u);
+
+    // Lists and tables can have less room than the enclosing Markdown.
+    const long = "$a+b+c+d+e+f+g+h+i+j=k$";
+    for (const source of [`- Example ${long} next`, `| a | b |\n|---|---|\n| ${long} | text |`]) {
+      const component = new Markdown(source, 0, 0, markdownTheme);
+      for (const width of [24, 80, 18]) {
+        const lines = component.render(width);
+        assert.equal(kittyImageCount(lines), 1);
+        assert.doesNotMatch(lines.join("\n"), /[\ue000-\uf8ff]/u);
+        assert.ok(lines.every(line => visibleWidth(line) <= width));
+        assert.deepEqual(component.render(width), lines);
+        assert.equal((component as unknown as { text: string }).text, source);
+      }
+    }
+
     const centered = new Markdown("$$x$$", 3, 0, markdownTheme);
     const centeredImage = imageLines(centered.render(41))[0];
     assert.ok(centeredImage);
